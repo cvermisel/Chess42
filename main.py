@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://pre-guidance-affair-care.trycloudflare.com")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://chess42.onrender.com/")
 
 BASE_DIR = Path(__file__).resolve().parent
 BOT_ID = 999999
