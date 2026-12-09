@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://chess42.onrender.com/")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://pre-guidance-affair-care.trycloudflare.com")
 
 BASE_DIR = Path(__file__).resolve().parent
 BOT_ID = 999999
@@ -40,7 +40,15 @@ duels: dict[str, Any] = {
     "next_match_id": 1,
 }
 clans: dict[str, dict[str, Any]] = {}
+pair_wins: dict[tuple[int, int], list[float]] = {}
 state_lock = asyncio.Lock()
+TROPHY_MIN_MOVES = 10
+TROPHY_PAIR_WIN_LIMIT = 2
+TROPHY_PAIR_WINDOW_SECONDS = 3600
+SHORT_MATCH_TROPHY_NOTE = "⚠️ Партия слишком короткая (< 10 ходов) — кубки не начислены"
+PAIR_COOLDOWN_TROPHY_NOTE = (
+    "⚠️ Лимит побед над этим соперником (макс. 2 в час) — играй с другими!"
+)
 
 
 class PlayerRequest(BaseModel):
@@ -280,6 +288,31 @@ def _award_tornado(winner_id: int, loser_id: int) -> None:
         loser["tornado"] = max(0, loser.get("tornado", 0) - 20)
 
 
+def _award_match_trophies(match: dict[str, Any], winner_id: int, loser_id: int) -> None:
+    match.pop("trophy_note", None)
+    if match["moves_count"] < TROPHY_MIN_MOVES:
+        match["trophy_note"] = SHORT_MATCH_TROPHY_NOTE
+        return
+
+    now = time.time()
+    cutoff = now - TROPHY_PAIR_WINDOW_SECONDS
+    for pair, timestamps in list(pair_wins.items()):
+        recent_wins = [timestamp for timestamp in timestamps if timestamp > cutoff]
+        if recent_wins:
+            pair_wins[pair] = recent_wins
+        else:
+            del pair_wins[pair]
+
+    pair = (winner_id, loser_id)
+    recent_wins = pair_wins.get(pair, [])
+    if len(recent_wins) >= TROPHY_PAIR_WIN_LIMIT:
+        match["trophy_note"] = PAIR_COOLDOWN_TROPHY_NOTE
+        return
+
+    pair_wins.setdefault(pair, []).append(now)
+    _award_tornado(winner_id, loser_id)
+
+
 def _is_practice_match(match: dict[str, Any]) -> bool:
     return any(
         player is not None
@@ -310,7 +343,7 @@ def _finish_match(match: dict[str, Any], winner_id: int | None, mode: str) -> No
         match["finished"] = True
         loser = match["p2"] if match["p1"]["id"] == winner_id else match["p1"]
         if not is_practice_match:
-            _award_tornado(winner_id, loser["id"])
+            _award_match_trophies(match, winner_id, loser["id"])
         _advance_tournament()
         return
 
@@ -318,6 +351,8 @@ def _finish_match(match: dict[str, Any], winner_id: int | None, mode: str) -> No
         return
     match["finished"] = True
     if winner is None:
+        if not is_practice_match and match["moves_count"] < TROPHY_MIN_MOVES:
+            match["trophy_note"] = SHORT_MATCH_TROPHY_NOTE
         match["winner"] = None
         return
     if is_practice_match:
@@ -330,7 +365,7 @@ def _finish_match(match: dict[str, Any], winner_id: int | None, mode: str) -> No
         winner_record["wins"] += 1
     if loser_record is not None:
         loser_record["losses"] += 1
-    _award_tornado(winner_id, loser["id"])
+    _award_match_trophies(match, winner_id, loser["id"])
     match["winner"] = _duel_snapshot(winner)
 
 
