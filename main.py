@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import random
@@ -20,8 +21,10 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://pre-guidance-affair-care.trycloudflare.com")
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")
 
 BASE_DIR = Path(__file__).resolve().parent
+DATA_FILE = BASE_DIR / "data.json"
 BOT_ID = 999999
 BOT_NAME = "Тестовый Братуха"
 STARTING_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
@@ -40,6 +43,7 @@ duels: dict[str, Any] = {
     "next_match_id": 1,
 }
 clans: dict[str, dict[str, Any]] = {}
+payout_claimed: set[int] = set()
 pair_wins: dict[tuple[int, int], list[float]] = {}
 state_lock = asyncio.Lock()
 TROPHY_MIN_MOVES = 10
@@ -49,6 +53,70 @@ SHORT_MATCH_TROPHY_NOTE = "⚠️ Партия слишком короткая (
 PAIR_COOLDOWN_TROPHY_NOTE = (
     "⚠️ Лимит побед над этим соперником (макс. 2 в час) — играй с другими!"
 )
+
+
+def save_state() -> None:
+    data = {
+        "players": {
+            str(int(player_id)): player
+            for player_id, player in duels["players"].items()
+        },
+        "clans": clans,
+        "payout_claimed": sorted(payout_claimed),
+    }
+    temporary_path = DATA_FILE.with_suffix(".json.tmp")
+    with temporary_path.open("w", encoding="utf-8") as state_file:
+        json.dump(data, state_file, ensure_ascii=False, indent=2)
+    os.replace(temporary_path, DATA_FILE)
+
+
+def load_state() -> None:
+    if not DATA_FILE.is_file():
+        return
+    with DATA_FILE.open("r", encoding="utf-8") as state_file:
+        data = json.load(state_file)
+    if not isinstance(data, dict):
+        raise ValueError("Корневое значение data.json должно быть объектом")
+
+    saved_players = data.get("players", {})
+    if not isinstance(saved_players, dict):
+        raise ValueError("Поле players в data.json должно быть объектом")
+    players: dict[int, dict[str, Any]] = {}
+    for raw_id, raw_player in saved_players.items():
+        player_id = int(raw_id)
+        if not isinstance(raw_player, dict):
+            raise ValueError(f"Данные игрока {player_id} в data.json должны быть объектом")
+        player = dict(raw_player)
+        player["id"] = player_id
+        player.setdefault("name", f"Игрок {player_id}")
+        player.setdefault("wins", 0)
+        player.setdefault("losses", 0)
+        player.setdefault("tornado", 0)
+        player.setdefault("last_seen", 0)
+        player.setdefault("clan_id", None)
+        players[player_id] = player
+
+    saved_clans = data.get("clans", {})
+    if not isinstance(saved_clans, dict):
+        raise ValueError("Поле clans в data.json должно быть объектом")
+    loaded_clans = {}
+    for clan_id, raw_clan in saved_clans.items():
+        if not isinstance(raw_clan, dict):
+            raise ValueError(f"Данные клана {clan_id} в data.json должны быть объектом")
+        clan = dict(raw_clan)
+        clan["id"] = str(clan_id)
+        if clan.get("creator_id") is not None:
+            clan["creator_id"] = int(clan["creator_id"])
+        loaded_clans[str(clan_id)] = clan
+
+    saved_payouts = data.get("payout_claimed", [])
+    if not isinstance(saved_payouts, list):
+        raise ValueError("Поле payout_claimed в data.json должно быть списком")
+    duels["players"] = players
+    clans.clear()
+    clans.update(loaded_clans)
+    payout_claimed.clear()
+    payout_claimed.update(int(player_id) for player_id in saved_payouts)
 
 
 class PlayerRequest(BaseModel):
@@ -99,7 +167,7 @@ class WinRequest(BaseModel):
 
 def _snapshot(player: dict[str, Any]) -> dict[str, Any]:
     return {
-        "id": player["id"],
+        "id": int(player["id"]),
         "name": player["name"],
         "wins": player.get("wins", 0),
         "losses": player.get("losses", 0),
@@ -109,6 +177,7 @@ def _snapshot(player: dict[str, Any]) -> dict[str, Any]:
 
 
 def _ensure_duel_player(player_id: int, name: str) -> dict[str, Any]:
+    player_id = int(player_id)
     player = duels["players"].get(player_id)
     if player is None:
         player = {
@@ -121,13 +190,17 @@ def _ensure_duel_player(player_id: int, name: str) -> dict[str, Any]:
             "clan_id": None,
         }
         duels["players"][player_id] = player
+        save_state()
     else:
+        name_changed = player["name"] != name
         player["name"] = name
         player["last_seen"] = time.time()
         player.setdefault("wins", 0)
         player.setdefault("losses", 0)
         player.setdefault("tornado", 0)
         player.setdefault("clan_id", None)
+        if name_changed:
+            save_state()
     return player
 
 
@@ -234,7 +307,7 @@ def _public_tournament() -> dict[str, Any]:
 
 def _public_duels() -> dict[str, Any]:
     players = sorted(
-        (dict(player) for player in duels["players"].values()),
+        ({**dict(player), "id": int(player["id"])} for player in duels["players"].values()),
         key=lambda player: (
             -player.get("tornado", 0),
             -player.get("wins", 0),
@@ -246,7 +319,14 @@ def _public_duels() -> dict[str, Any]:
     matches = sorted(active_matches + recent_finished, key=lambda match: match["id"], reverse=True)
     return {
         "players": players,
-        "challenges": [dict(challenge) for challenge in duels["challenges"]],
+        "challenges": [
+            {
+                **dict(challenge),
+                "from_id": int(challenge["from_id"]),
+                "to_id": int(challenge["to_id"]),
+            }
+            for challenge in duels["challenges"]
+        ],
         "matches": [_public_duel_match(match) for match in matches],
     }
 
@@ -280,19 +360,28 @@ def _find_match(mode: str, match_id: int) -> dict[str, Any] | None:
 
 
 def _award_tornado(winner_id: int, loser_id: int) -> None:
+    winner_id = int(winner_id)
+    loser_id = int(loser_id)
     winner = duels["players"].get(winner_id)
     loser = duels["players"].get(loser_id)
+    changed = False
     if winner is not None:
         winner["tornado"] = winner.get("tornado", 0) + 30
+        changed = True
     if loser is not None:
         loser["tornado"] = max(0, loser.get("tornado", 0) - 20)
+        changed = True
+    if changed:
+        save_state()
 
 
-def _award_match_trophies(match: dict[str, Any], winner_id: int, loser_id: int) -> None:
+def _award_match_trophies(match: dict[str, Any], winner_id: int, loser_id: int) -> bool:
+    winner_id = int(winner_id)
+    loser_id = int(loser_id)
     match.pop("trophy_note", None)
     if match["moves_count"] < TROPHY_MIN_MOVES:
         match["trophy_note"] = SHORT_MATCH_TROPHY_NOTE
-        return
+        return False
 
     now = time.time()
     cutoff = now - TROPHY_PAIR_WINDOW_SECONDS
@@ -307,23 +396,29 @@ def _award_match_trophies(match: dict[str, Any], winner_id: int, loser_id: int) 
     recent_wins = pair_wins.get(pair, [])
     if len(recent_wins) >= TROPHY_PAIR_WIN_LIMIT:
         match["trophy_note"] = PAIR_COOLDOWN_TROPHY_NOTE
-        return
+        return False
 
     pair_wins.setdefault(pair, []).append(now)
     _award_tornado(winner_id, loser_id)
+    return True
 
 
 def _is_practice_match(match: dict[str, Any]) -> bool:
     return any(
         player is not None
-        and (player.get("id") == BOT_ID or player.get("name") == BOT_NAME)
+        and (int(player.get("id", 0)) == BOT_ID or player.get("name") == BOT_NAME)
         for player in (match["p1"], match["p2"])
     )
 
 
 def _finish_match(match: dict[str, Any], winner_id: int | None, mode: str) -> None:
+    if winner_id is not None:
+        winner_id = int(winner_id)
     winner = next(
-        (player for player in (match["p1"], match["p2"]) if player is not None and player["id"] == winner_id),
+        (
+            player for player in (match["p1"], match["p2"])
+            if player is not None and int(player["id"]) == winner_id
+        ),
         None,
     ) if winner_id is not None else None
     if winner_id is not None and winner is None:
@@ -341,7 +436,7 @@ def _finish_match(match: dict[str, Any], winner_id: int | None, mode: str) -> No
             return
         match["winner"] = _snapshot(winner)
         match["finished"] = True
-        loser = match["p2"] if match["p1"]["id"] == winner_id else match["p1"]
+        loser = match["p2"] if int(match["p1"]["id"]) == winner_id else match["p1"]
         if not is_practice_match:
             _award_match_trophies(match, winner_id, loser["id"])
         _advance_tournament()
@@ -358,19 +453,22 @@ def _finish_match(match: dict[str, Any], winner_id: int | None, mode: str) -> No
     if is_practice_match:
         match["winner"] = _duel_snapshot(winner)
         return
-    loser = match["p2"] if match["p1"]["id"] == winner_id else match["p1"]
+    loser = match["p2"] if int(match["p1"]["id"]) == winner_id else match["p1"]
     winner_record = duels["players"].get(winner_id)
     loser_record = duels["players"].get(loser["id"])
     if winner_record is not None:
         winner_record["wins"] += 1
     if loser_record is not None:
         loser_record["losses"] += 1
-    _award_match_trophies(match, winner_id, loser["id"])
+    trophies_awarded = _award_match_trophies(match, winner_id, loser["id"])
+    if not trophies_awarded:
+        save_state()
     match["winner"] = _duel_snapshot(winner)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    load_state()
     bot = None
     polling_task = None
     if BOT_TOKEN:
@@ -463,15 +561,19 @@ async def heartbeat(request: PlayerRequest) -> dict[str, Any]:
     name = request.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Имя не может быть пустым")
-    if request.player_id == BOT_ID:
+    player_id = int(request.player_id)
+    if player_id == BOT_ID:
         raise HTTPException(status_code=400, detail="Этот ID зарезервирован для тренировочного бота")
     async with state_lock:
-        _ensure_duel_player(request.player_id, name)
-        return _public_state()
+        _ensure_duel_player(player_id, name)
+        state = _public_state()
+        state["is_admin"] = bool(ADMIN_CHAT_ID) and str(player_id) == str(ADMIN_CHAT_ID)
+        return state
 
 
 @app.post("/api/clans/create")
 async def create_clan(request: ClanCreateRequest) -> dict[str, Any]:
+    user_id = int(request.user_id)
     tag = request.tag.strip().upper()
     name = request.name.strip()
     if not tag or len(tag) > 5:
@@ -479,9 +581,9 @@ async def create_clan(request: ClanCreateRequest) -> dict[str, Any]:
     if not name:
         raise HTTPException(status_code=422, detail="Название клана не может быть пустым")
     async with state_lock:
-        player = duels["players"].get(request.user_id)
+        player = duels["players"].get(user_id)
         if player is None:
-            raise HTTPException(status_code=404, detail="Сначала войдите в лобби")
+            player = _ensure_duel_player(user_id, f"Игрок {user_id}")
         if player.get("clan_id") is not None:
             raise HTTPException(status_code=409, detail="Сначала покиньте текущий клан")
         clan_id = uuid.uuid4().hex
@@ -489,36 +591,40 @@ async def create_clan(request: ClanCreateRequest) -> dict[str, Any]:
             "id": clan_id,
             "tag": tag,
             "name": name,
-            "creator_id": request.user_id,
+            "creator_id": user_id,
         }
         player["clan_id"] = clan_id
+        save_state()
         return _public_state()
 
 
 @app.post("/api/clans/join")
 async def join_clan(request: ClanJoinRequest) -> dict[str, Any]:
+    user_id = int(request.user_id)
     async with state_lock:
-        player = duels["players"].get(request.user_id)
+        player = duels["players"].get(user_id)
         if player is None:
-            raise HTTPException(status_code=404, detail="Сначала войдите в лобби")
+            player = _ensure_duel_player(user_id, f"Игрок {user_id}")
         if request.clan_id is not None and request.clan_id not in clans:
             raise HTTPException(status_code=404, detail="Клан не найден")
         player["clan_id"] = request.clan_id
+        save_state()
         return _public_state()
 
 
 @app.post("/api/tournament/join")
 async def tournament_join(request: PlayerRequest) -> dict[str, Any]:
+    player_id = int(request.player_id)
     name = request.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Имя не может быть пустым")
     async with state_lock:
         if tournament["status"] != "registration":
             raise HTTPException(status_code=409, detail="Регистрация в турнир закрыта")
-        _ensure_duel_player(request.player_id, name)
+        _ensure_duel_player(player_id, name)
         tournament["players"].setdefault(
-            request.player_id,
-            {"id": request.player_id, "name": name},
+            player_id,
+            {"id": player_id, "name": name},
         )
         return _public_state()
 
@@ -556,15 +662,17 @@ async def tournament_reset() -> dict[str, Any]:
 @app.post("/api/duels/challenge")
 @app.post("/api/challenge", include_in_schema=False)
 async def create_challenge(request: ChallengeRequest) -> dict[str, Any]:
-    if request.from_id == request.to_id:
+    from_id = int(request.from_id)
+    to_id = int(request.to_id)
+    if from_id == to_id:
         raise HTTPException(status_code=400, detail="Нельзя вызвать на дуэль самого себя")
     async with state_lock:
-        challenger = duels["players"].get(request.from_id)
-        challenged = duels["players"].get(request.to_id)
+        challenger = duels["players"].get(from_id)
+        challenged = duels["players"].get(to_id)
         if challenger is None or challenged is None:
             raise HTTPException(status_code=404, detail="Игрок не найден в лобби")
         duplicate = any(
-            {challenge["from_id"], challenge["to_id"]} == {request.from_id, request.to_id}
+            {int(challenge["from_id"]), int(challenge["to_id"])} == {from_id, to_id}
             for challenge in duels["challenges"]
         )
         if duplicate:
@@ -583,14 +691,16 @@ async def create_challenge(request: ChallengeRequest) -> dict[str, Any]:
 @app.post("/api/duels/respond")
 @app.post("/api/challenge/respond", include_in_schema=False)
 async def respond_to_challenge(request: ChallengeRespondRequest) -> dict[str, Any]:
+    challenge_id = int(request.challenge_id)
+    player_id = int(request.player_id)
     async with state_lock:
         challenge = next(
-            (item for item in duels["challenges"] if item["id"] == request.challenge_id),
+            (item for item in duels["challenges"] if int(item["id"]) == challenge_id),
             None,
         )
         if challenge is None:
             raise HTTPException(status_code=404, detail="Вызов уже недоступен")
-        if challenge["to_id"] != request.player_id:
+        if int(challenge["to_id"]) != player_id:
             raise HTTPException(status_code=403, detail="Этот вызов адресован другому игроку")
         challenger = duels["players"].get(challenge["from_id"])
         challenged = duels["players"].get(challenge["to_id"])
@@ -605,11 +715,12 @@ async def respond_to_challenge(request: ChallengeRespondRequest) -> dict[str, An
 @app.post("/api/duels/bot")
 @app.post("/api/bot_duel", include_in_schema=False)
 async def create_bot_duel(request: BotDuelRequest) -> dict[str, Any]:
+    player_id = int(request.player_id)
     async with state_lock:
-        player = duels["players"].get(request.player_id)
+        player = duels["players"].get(player_id)
         if player is None:
             raise HTTPException(status_code=404, detail="Сначала войдите в лобби")
-        if player["id"] == BOT_ID:
+        if int(player["id"]) == BOT_ID:
             raise HTTPException(status_code=400, detail="Нельзя начать тренировку от имени бота")
         bot = {"id": BOT_ID, "name": BOT_NAME, "wins": 0, "losses": 0, "tornado": 0}
         _new_duel_match(player, bot)
@@ -624,6 +735,7 @@ async def duels_reset() -> dict[str, Any]:
             player["wins"] = 0
             player["losses"] = 0
             player["tornado"] = 0
+        save_state()
         duels["challenges"].clear()
         duels["matches"].clear()
         duels["next_challenge_id"] = 1
@@ -633,14 +745,17 @@ async def duels_reset() -> dict[str, Any]:
 
 @app.post("/api/move")
 async def record_move(request: MoveRequest) -> dict[str, Any]:
+    match_id = int(request.match_id)
+    player_id = int(request.player_id)
+    winner_id = int(request.winner_id) if request.winner_id is not None else None
     async with state_lock:
-        match = _find_match(request.mode, request.match_id)
+        match = _find_match(request.mode, match_id)
         if match is None:
             raise HTTPException(status_code=404, detail="Партия не найдена")
         if match["finished"]:
             return _public_state()
         p1, p2 = match["p1"], match["p2"]
-        if p2 is None or request.player_id not in (p1["id"], p2["id"]):
+        if p2 is None or player_id not in (int(p1["id"]), int(p2["id"])):
             raise HTTPException(status_code=403, detail="Вы не участвуете в этой партии")
         fen_parts = request.fen.split()
         current_fen_parts = match["fen"].split()
@@ -648,33 +763,37 @@ async def record_move(request: MoveRequest) -> dict[str, Any]:
             raise HTTPException(status_code=422, detail="Некорректная позиция партии")
         if len(current_fen_parts) != 6 or current_fen_parts[1] not in ("w", "b"):
             raise HTTPException(status_code=409, detail="Позиция партии повреждена")
-        expected_player = p1["id"] if current_fen_parts[1] == "w" else p2["id"]
-        if request.player_id != expected_player:
+        expected_player = int(p1["id"]) if current_fen_parts[1] == "w" else int(p2["id"])
+        if player_id != expected_player:
             raise HTTPException(status_code=409, detail="Сейчас ход соперника")
-        if request.winner_id is not None and request.winner_id not in (p1["id"], p2["id"]):
+        if winner_id is not None and winner_id not in (int(p1["id"]), int(p2["id"])):
             raise HTTPException(status_code=400, detail="Победитель не участвует в этой партии")
-        if request.winner_id is not None and (
-            not request.is_game_over or request.winner_id != request.player_id
+        if winner_id is not None and (
+            not request.is_game_over or winner_id != player_id
         ):
             raise HTTPException(status_code=400, detail="Некорректный результат партии")
         match["fen"] = request.fen
         match["moves_count"] += 1
         if request.is_game_over:
-            _finish_match(match, request.winner_id, request.mode)
+            _finish_match(match, winner_id, request.mode)
         return _public_state()
 
 
 @app.post("/api/win")
 async def record_win(request: WinRequest) -> dict[str, Any]:
+    match_id = int(request.match_id)
+    player_id = int(request.player_id)
     async with state_lock:
-        match = _find_match(request.mode, request.match_id)
+        match = _find_match(request.mode, match_id)
         if match is None:
             raise HTTPException(status_code=404, detail="Партия не найдена")
         if match["finished"]:
             return _public_state()
-        if match["p2"] is None or request.player_id not in (match["p1"]["id"], match["p2"]["id"]):
+        if match["p2"] is None or player_id not in (
+            int(match["p1"]["id"]), int(match["p2"]["id"])
+        ):
             raise HTTPException(status_code=400, detail="Игрок не участвует в этой партии")
-        _finish_match(match, request.player_id, request.mode)
+        _finish_match(match, player_id, request.mode)
         return _public_state()
 
 

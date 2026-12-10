@@ -188,7 +188,7 @@
         <div id="bracket"></div>
       </section>
       <div class="actions reset-row">
-        <button class="secondary" id="tournament-reset">🔄 Сбросить турнир</button>
+        <button class="secondary" id="tournament-reset" hidden>🔄 Сбросить турнир</button>
       </div>
     </section>
 
@@ -212,7 +212,7 @@
         <ul class="player-list" id="leaderboard"></ul>
       </section>
       <div class="actions reset-row">
-        <button class="secondary" id="duels-reset">🔄 Сбросить дуэли</button>
+        <button class="secondary" id="duels-reset" hidden>🔄 Сбросить дуэли</button>
       </div>
       <div class="actions">
         <button class="secondary bot-button" id="bot-duel">🤖 Разминка с ботом</button>
@@ -290,6 +290,8 @@
     let botMoveKey = null;
     let botMoveFailedKey = null;
     let botRecovery = null;
+    let isAdmin = false;
+    const pendingActionKeys = new Set();
     const $ = (id) => document.getElementById(id);
 
     async function api(path, body) {
@@ -301,6 +303,21 @@
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Не удалось выполнить действие");
       return data;
+    }
+
+    async function withButtonsPending(buttons, action, key = null) {
+      if (key !== null && pendingActionKeys.has(key)) return;
+      const previousStates = [...new Set(buttons.filter(Boolean))]
+        .map((button) => [button, button.disabled]);
+      if (previousStates.length && previousStates.every(([, disabled]) => disabled)) return;
+      if (key !== null) pendingActionKeys.add(key);
+      previousStates.forEach(([button]) => { button.disabled = true; });
+      try {
+        return await action();
+      } finally {
+        previousStates.forEach(([button, disabled]) => { button.disabled = disabled; });
+        if (key !== null) pendingActionKeys.delete(key);
+      }
     }
 
     function showNotice(mode, message = "") {
@@ -320,7 +337,7 @@
     }
     function playerRecord(player, state = latestState) {
       const players = state.duels && state.duels.players ? state.duels.players : [];
-      return players.find((item) => item.id === player.id) || player;
+      return players.find((item) => Number(item.id) === Number(player.id)) || player;
     }
     function playerRank(player, state = latestState) {
       const record = playerRecord(player, state);
@@ -373,8 +390,8 @@
         return;
       }
       if (!match.winner) notify("🤝 Ничья! Банки Tornado не изменились.");
-      else if (match.winner.id === playerId) notify("🏆 Победа! +30 ⚡ банок Tornado!");
-      else if (match.p1.id === playerId || match.p2.id === playerId) {
+      else if (Number(match.winner.id) === Number(playerId)) notify("🏆 Победа! +30 ⚡ банок Tornado!");
+      else if (Number(match.p1.id) === Number(playerId) || Number(match.p2.id) === Number(playerId)) {
         notify("💀 Поражение! -20 ⚡ банок Tornado!");
       } else {
         notify(`🏁 Партия завершена. Победитель: ${displayPlayerName(match.winner)}.`);
@@ -382,7 +399,7 @@
     }
     function isPracticeMatch(match) {
       return [match.p1, match.p2].some(
-        (player) => player && (player.id === BOT_ID || player.name === BOT_NAME)
+        (player) => player && (Number(player.id) === Number(BOT_ID) || player.name === BOT_NAME)
       );
     }
     function reconcileActiveMatch(state) {
@@ -417,12 +434,12 @@
         players.forEach((player) => {
           const row = document.createElement("li");
           row.className = "player-row";
-          row.textContent = player.id === playerId
+          row.textContent = Number(player.id) === Number(playerId)
             ? `${displayPlayerName(player)} — это вы` : displayPlayerName(player);
           playerList.append(row);
         });
       }
-      const joined = players.some((player) => player.id === playerId);
+      const joined = players.some((player) => Number(player.id) === Number(playerId));
       $("tournament-join").hidden = !isRegistration;
       $("tournament-join").disabled = joined;
       $("tournament-join").textContent = joined ? "✅ Вы уже в списке" : "✋ Вписаться в замес";
@@ -452,7 +469,7 @@
             } else {
               const name = document.createElement("span");
               name.textContent = displayPlayerName(player);
-              if (match.winner && match.winner.id === player.id) row.classList.add("winner");
+              if (match.winner && Number(match.winner.id) === Number(player.id)) row.classList.add("winner");
               row.append(name);
             }
             box.append(row);
@@ -480,25 +497,25 @@
     }
 
     function renderInvites(state) {
-      const invites = state.challenges.filter((challenge) => challenge.to_id === playerId);
+      const invites = state.challenges.filter((challenge) => Number(challenge.to_id) === Number(playerId));
       $("invite-section").hidden = invites.length === 0;
       $("incoming-invites").replaceChildren();
       invites.forEach((invite) => {
         const row = document.createElement("li");
         row.className = "invite-card";
         const label = document.createElement("strong");
-        const inviter = state.players.find((player) => player.id === invite.from_id)
+        const inviter = state.players.find((player) => Number(player.id) === Number(invite.from_id))
           || { id: invite.from_id, name: invite.from_name };
         label.textContent = `⚔️ Тебя вызывает на дуэль ${displayPlayerName(inviter)}!`;
         const actions = document.createElement("div");
         actions.className = "invite-actions";
         const accept = document.createElement("button");
         accept.textContent = "🔥 Принять бой";
-        accept.addEventListener("click", () => respondToInvite(invite, true));
+        accept.addEventListener("click", () => respondToInvite(invite, true, [accept, decline]));
         const decline = document.createElement("button");
         decline.className = "secondary";
         decline.textContent = "🐔 Слиться";
-        decline.addEventListener("click", () => respondToInvite(invite, false));
+        decline.addEventListener("click", () => respondToInvite(invite, false, [accept, decline]));
         actions.append(accept, decline);
         row.append(label, actions);
         $("incoming-invites").append(row);
@@ -508,8 +525,8 @@
     function renderOnlinePlayers(state) {
       const onlinePlayers = state.players.filter((player) => {
         const lastSeen = Number(player.last_seen);
-        return player.id !== playerId &&
-          player.id !== BOT_ID &&
+        return Number(player.id) !== Number(playerId) &&
+          Number(player.id) !== Number(BOT_ID) &&
           player.name !== BOT_NAME &&
           Number.isFinite(lastSeen) &&
           Date.now() / 1000 - lastSeen <= 15;
@@ -530,17 +547,17 @@
         info.append(name, trophies);
         const pending = state.challenges.some(
           (challenge) =>
-            (challenge.from_id === playerId && challenge.to_id === player.id) ||
-            (challenge.from_id === player.id && challenge.to_id === playerId)
+            (Number(challenge.from_id) === Number(playerId) && Number(challenge.to_id) === Number(player.id)) ||
+            (Number(challenge.from_id) === Number(player.id) && Number(challenge.to_id) === Number(playerId))
         );
         const outgoing = state.challenges.some(
-          (challenge) => challenge.from_id === playerId && challenge.to_id === player.id
+          (challenge) => Number(challenge.from_id) === Number(playerId) && Number(challenge.to_id) === Number(player.id)
         );
         const button = document.createElement("button");
         button.disabled = pending;
         button.textContent = outgoing ? "⏳ Вызов отправлен"
           : pending ? "📩 Ответь на вызов выше" : "⚔️ Вызвать на дуэль";
-        button.addEventListener("click", () => sendChallenge(player.id));
+        button.addEventListener("click", () => sendChallenge(player.id, button));
         row.append(info, button);
         list.append(row);
       });
@@ -565,7 +582,7 @@
         const info = document.createElement("div");
         info.className = "player-info";
         const name = document.createElement("span");
-        name.textContent = player.id === playerId
+        name.textContent = Number(player.id) === Number(playerId)
           ? `${displayPlayerName(player)} — это вы` : displayPlayerName(player);
         const record = document.createElement("span");
         record.textContent = `Побед: ${player.wins} / Поражений: ${player.losses}`;
@@ -582,7 +599,7 @@
       const clanList = $("clan-leaderboard");
       const clanMap = state.clans || {};
       const members = state.duels.players || [];
-      const currentPlayer = members.find((player) => player.id === playerId);
+      const currentPlayer = members.find((player) => Number(player.id) === Number(playerId));
       const currentClan = currentPlayer && currentPlayer.clan_id
         ? clanMap[currentPlayer.clan_id] : null;
       $("my-clan").hidden = !currentClan;
@@ -621,7 +638,7 @@
         const isCurrentClan = currentClan && currentClan.id === clan.id;
         button.disabled = Boolean(isCurrentClan);
         button.textContent = isCurrentClan ? "✅ Ваш клан" : "➕ Вступить";
-        button.addEventListener("click", () => changeClan(clan.id));
+        button.addEventListener("click", () => changeClan(clan.id, button));
         row.append(info, button);
         clanList.append(row);
       });
@@ -654,9 +671,12 @@
         row.append(info);
         if (!match.finished) {
           const button = document.createElement("button");
-          button.textContent = match.p1.id === playerId || match.p2.id === playerId
+          button.textContent = Number(match.p1.id) === Number(playerId) || Number(match.p2.id) === Number(playerId)
             ? "⚔️ В бой" : "👁 Смотреть";
-          button.addEventListener("click", () => openMatchView("duels", match.id));
+          button.addEventListener("click", () => {
+            if (isPracticeMatch(match)) startBotDuel();
+            else openMatchView("duels", match.id);
+          });
           row.append(button);
         }
         list.append(row);
@@ -665,7 +685,10 @@
 
     function render(state) {
       latestState = state;
-      const currentPlayer = state.duels.players.find((player) => player.id === playerId);
+      if (typeof state.is_admin === "boolean") isAdmin = state.is_admin;
+      $("tournament-reset").hidden = !isAdmin;
+      $("duels-reset").hidden = !isAdmin;
+      const currentPlayer = state.duels.players.find((player) => Number(player.id) === Number(playerId));
       $("tornado-balance").textContent =
         `⚡ Банки Tornado: ${currentPlayer ? Number(currentPlayer.tornado) || 0 : 0} 🏆`;
       reconcileActiveMatch(state);
@@ -703,64 +726,70 @@
       }
     }
 
-    async function perform(path, body, mode) {
-      showNotice(mode);
-      try { render(await api(path, body)); }
-      catch (error) { showNotice(mode, error.message); }
+    async function perform(path, body, mode, button) {
+      const key = path === "duels/challenge" ? `challenge:${Number(body.to_id)}`
+        : path.startsWith("clans/") ? `clan:${Number(body.user_id)}`
+        : `action:${path}`;
+      return withButtonsPending(button ? [button] : [], async () => {
+        showNotice(mode);
+        try { render(await api(path, body)); }
+        catch (error) { showNotice(mode, error.message); }
+      }, key);
     }
 
-    async function sendChallenge(toId) {
-      await perform("duels/challenge", { from_id: playerId, to_id: toId }, "duels");
+    async function sendChallenge(toId, button) {
+      await perform("duels/challenge", { from_id: playerId, to_id: Number(toId) }, "duels", button);
     }
 
-    async function changeClan(clanId) {
-      showNotice("clans");
-      try {
-        render(await api("clans/join", { user_id: playerId, clan_id: clanId }));
-      } catch (error) {
-        showNotice("clans", error.message);
-      }
+    async function changeClan(clanId, button) {
+      await perform("clans/join", { user_id: playerId, clan_id: clanId }, "clans", button);
     }
 
     async function createClan(event) {
       event.preventDefault();
-      showNotice("clans");
-      try {
-        const state = await api("clans/create", {
-          user_id: playerId,
-          tag: $("clan-tag").value,
-          name: $("clan-name").value
-        });
-        $("clan-form").reset();
-        render(state);
-      } catch (error) {
-        showNotice("clans", error.message);
-      }
+      const button = $("clan-form").querySelector('[type="submit"]');
+      await withButtonsPending([button], async () => {
+        showNotice("clans");
+        try {
+          const state = await api("clans/create", {
+            user_id: playerId,
+            tag: $("clan-tag").value,
+            name: $("clan-name").value
+          });
+          $("clan-form").reset();
+          render(state);
+        } catch (error) {
+          showNotice("clans", error.message);
+        }
+      }, `clan:${Number(playerId)}`);
     }
 
-    async function respondToInvite(invite, accept) {
-      showNotice("duels");
-      try {
-        const state = await api("duels/respond", {
-          challenge_id: invite.id,
-          player_id: playerId,
-          accept
-        });
-        render(state);
-        if (accept) {
-          const match = state.duels.matches.find(
-            (item) => item.p1.id === invite.from_id && item.p2.id === playerId && !item.finished
-          );
-          if (match) openMatchView("duels", match.id);
+    async function respondToInvite(invite, accept, buttons) {
+      await withButtonsPending(buttons, async () => {
+        showNotice("duels");
+        try {
+          const state = await api("duels/respond", {
+            challenge_id: invite.id,
+            player_id: playerId,
+            accept
+          });
+          render(state);
+          if (accept) {
+            const match = state.duels.matches.find(
+              (item) => Number(item.p1.id) === Number(invite.from_id) &&
+                Number(item.p2.id) === Number(playerId) && !item.finished
+            );
+            if (match) openMatchView("duels", match.id);
+          }
+        } catch (error) {
+          showNotice("duels", error.message);
         }
-      } catch (error) {
-        showNotice("duels", error.message);
-      }
+      }, `invite:${Number(invite.id)}`);
     }
 
     async function startBotDuel() {
       cancelBotMove();
-      const currentUser = latestState.duels.players.find((player) => player.id === playerId)
+      const currentUser = latestState.duels.players.find((player) => Number(player.id) === Number(playerId))
         || { id: playerId, name: playerName, tornado: 0 };
       const game = new window.Chess();
       const localBotMatch = {
@@ -789,10 +818,15 @@
     }
 
     function openMatchView(mode, matchId) {
+      const match = findMatch(latestState, mode, matchId);
+      if (mode === "duels" && match && isPracticeMatch(match)) {
+        startBotDuel();
+        return;
+      }
       activeTab = mode;
       activeMatchMode = mode;
       activeMatchId = matchId;
-      activeMatch = findMatch(latestState, mode, matchId);
+      activeMatch = match;
       selectedSquare = null;
       currentGame = null;
       currentGameKey = null;
@@ -812,16 +846,16 @@
         currentGame = new window.Chess(match.fen);
         currentGameKey = gameKey;
         selectedSquare = null;
-      } else if (currentGame.fen() !== match.fen) {
+      } else if (!match.isLocalBot && currentGame.fen() !== match.fen) {
         currentGame.load(match.fen);
       }
-      const isPlayerOne = match.p1.id === playerId;
-      const isPlayerTwo = match.p2.id === playerId;
+      const isPlayerOne = Number(match.p1.id) === Number(playerId);
+      const isPlayerTwo = Number(match.p2.id) === Number(playerId);
       const playerColor = isPlayerOne ? "w" : isPlayerTwo ? "b" : null;
       const isActivePlayer = playerColor !== null && !match.finished;
       const isYourTurn = isActivePlayer && currentGame.turn() === playerColor && !movePending;
-      const botPlayer = mode === "duels" && match.p1.id === BOT_ID ? match.p1
-        : mode === "duels" && match.p2.id === BOT_ID ? match.p2 : null;
+      const botPlayer = mode === "duels" && Number(match.p1.id) === Number(BOT_ID) ? match.p1
+        : mode === "duels" && Number(match.p2.id) === Number(BOT_ID) ? match.p2 : null;
       const botColor = botPlayer === match.p1 ? "w" : "b";
       const botKey = botPlayer ? `${mode}:${match.id}:${currentGame.fen()}` : null;
       const botFailed = botKey !== null && botMoveFailedKey === botKey;
@@ -881,8 +915,8 @@
 
     function selectSquare(square, match, mode) {
       if (movePending || activeMatchId !== match.id || activeMatchMode !== mode || match.finished) return;
-      const playerColor = match.p1.id === playerId ? "w"
-        : match.p2.id === playerId ? "b" : null;
+      const playerColor = Number(match.p1.id) === Number(playerId) ? "w"
+        : Number(match.p2.id) === Number(playerId) ? "b" : null;
       if (!playerColor || currentGame.turn() !== playerColor) return;
       const legalMoves = availableMoves(playerColor);
       if (selectedSquare) {
@@ -937,7 +971,7 @@
             ...match,
             finished: true,
             winner: winnerId === null ? null
-              : winnerId === match.p1.id ? match.p1 : match.p2
+              : Number(winnerId) === Number(match.p1.id) ? match.p1 : match.p2
           };
           announceResult(completedMatch);
           clearActiveMatch();
@@ -947,8 +981,8 @@
         movePending = false;
         match.fen = previousFen;
         currentGame.load(previousFen);
-        if (mode === "duels" && movingPlayerId === BOT_ID) {
-          const botColor = match.p1.id === BOT_ID ? "w" : "b";
+        if (mode === "duels" && Number(movingPlayerId) === Number(BOT_ID)) {
+          const botColor = Number(match.p1.id) === Number(BOT_ID) ? "w" : "b";
           await finishBotMatch(match, mode, movingPlayerId, botColor, previousFen, "error", error.message);
           return;
         }
@@ -961,7 +995,7 @@
       cancelBotMove();
       match.finished = true;
       match.winner = winnerId === null ? null
-        : winnerId === match.p1.id ? match.p1 : match.p2;
+        : Number(winnerId) === Number(match.p1.id) ? match.p1 : match.p2;
       showPageNotice(
         "🤖 Тренировочная партия окончена! (В разминке кубки Tornado не начисляются)"
       );
@@ -1143,7 +1177,7 @@
       }
       const match = findMatch(latestState, activeMatchMode, activeMatchId);
       if (!match) return;
-      const opponent = match.p1.id === playerId ? match.p2 : match.p1;
+      const opponent = Number(match.p1.id) === Number(playerId) ? match.p2 : match.p1;
       try {
         const state = await api("win", {
           mode: activeMatchMode,
@@ -1174,26 +1208,28 @@
     $("tab-tournament").addEventListener("click", () => switchTab("tournament"));
     $("tab-duels").addEventListener("click", () => switchTab("duels"));
     $("tab-clans").addEventListener("click", () => switchTab("clans"));
-    $("tournament-join").addEventListener("click", () => perform(
-      "tournament/join", { player_id: playerId, name: playerName }, "tournament"
+    $("tournament-join").addEventListener("click", (event) => perform(
+      "tournament/join", { player_id: playerId, name: playerName }, "tournament", event.currentTarget
     ));
-    $("tournament-start").addEventListener("click", () => perform(
-      "tournament/start", {}, "tournament"
+    $("tournament-start").addEventListener("click", (event) => perform(
+      "tournament/start", {}, "tournament", event.currentTarget
     ));
-    $("tournament-reset").addEventListener("click", () => perform(
-      "tournament/reset", {}, "tournament"
+    $("tournament-reset").addEventListener("click", (event) => perform(
+      "tournament/reset", {}, "tournament", event.currentTarget
     ));
-    $("duels-reset").addEventListener("click", () => perform(
-      "duels/reset", {}, "duels"
+    $("duels-reset").addEventListener("click", (event) => perform(
+      "duels/reset", {}, "duels", event.currentTarget
     ));
     $("clan-form").addEventListener("submit", createClan);
-    $("leave-clan").addEventListener("click", () => changeClan(null));
+    $("leave-clan").addEventListener("click", (event) => changeClan(null, event.currentTarget));
     $("bot-duel").addEventListener("click", startBotDuel);
     $("back-to-mode").addEventListener("click", () => {
       clearActiveMatch();
       render(latestState);
     });
-    $("resign").addEventListener("click", resign);
+    $("resign").addEventListener("click", (event) =>
+      withButtonsPending([event.currentTarget], resign, `resign:${activeMatchId}`)
+    );
     $("retry-bot").addEventListener("click", retryBotFinish);
     heartbeat();
     window.setInterval(heartbeat, 1500);
