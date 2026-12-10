@@ -72,20 +72,30 @@
     }
     .player-row > *, .invite-card > *, .match-card > *, .entrant > *,
     .resume-banner > * { min-width: 0; }
-    .player-info { min-width: 0; }
+    .player-info { flex: 1; min-width: 0; }
     .player-info strong, .player-info span, .player-name, .clan-membership strong,
     .board-player strong, .entrant > span, .match-info strong, .invite-card > strong,
     .champion strong {
       display: block; min-width: 0; max-width: 100%; overflow: hidden;
       text-overflow: ellipsis; white-space: nowrap;
     }
+    .player-row > .player-name, .player-info, .player-info > strong:not(.trophy-score),
+    .player-info > span, .match-info, .match-info > strong, .match-info > span,
+    .entrant > span, .invite-card > strong, .clan-membership > strong {
+      flex: 1; min-width: 0; overflow: visible; text-overflow: clip;
+      white-space: normal; word-break: break-word; overflow-wrap: anywhere;
+    }
     .player-name { flex: 1 1 auto; }
     .player-info span, .muted, .empty { color: var(--muted); font-size: 14px; }
     .player-row button, .invite-card button, .match-card button { min-height: 40px; padding: 8px 11px; flex: 0 0 auto; }
+    .player-row > button, .player-row > .trophy-score, .invite-actions,
+    .match-card > button, .match-actions {
+      flex-shrink: 0; white-space: nowrap; margin-left: 8px;
+    }
     .invite-section { border-color: #facc15aa; background: color-mix(in srgb, #facc15 13%, var(--surface)); }
     .invite-card { background: #facc1525; }
     .invite-actions { display: flex; gap: 8px; }
-    .invite-actions button { min-height: 38px; padding: 7px 10px; }
+    .invite-actions button { min-height: 38px; padding: 7px 10px; flex-shrink: 0; white-space: nowrap; }
     .bot-button { min-height: 38px; margin: 16px auto 0; padding: 8px 12px; font-size: 14px; }
     .clan-form { display: grid; gap: 9px; margin-top: 12px; }
     .clan-form label { color: var(--muted); font-size: 14px; }
@@ -164,7 +174,7 @@
     .reset-row { margin-top: 16px; }
     @media (max-width: 480px) {
       .player-row { align-items: flex-start; }
-      .player-row button { max-width: 48%; white-space: normal; }
+      .player-row button { max-width: none; white-space: nowrap; }
       .invite-card { align-items: flex-start; flex-direction: column; }
       .resume-banner { align-items: stretch; flex-direction: column; }
       .resume-banner button { width: 100%; }
@@ -748,6 +758,11 @@
         return;
       }
       const target = activeMatches.find(({ mode, match }) =>
+        !match.winner &&
+        match.p1 && match.p2 &&
+        Number(match.p1.id) !== Number(BOT_ID) &&
+        Number(match.p2.id) !== Number(BOT_ID) &&
+        (!match.last_move_at || Date.now() / 1000 - Number(match.last_move_at) < 600) &&
         !isPracticeMatch(match) &&
         !dismissedResumeMatchKeys.has(`${mode}:${match.id}`) &&
         [match.p1, match.p2].some((player) =>
@@ -1315,6 +1330,7 @@
         else notify(isPracticeMatch(match)
           ? "🤖 Тренировочная партия окончена! (В разминке с ботом банки Tornado не начисляются)"
           : "🏳️ Вы сдались. 💀 Поражение! -20 ⚡ банок Tornado!");
+        dismissedResumeMatchKeys.add(`${activeMatchMode}:${match.id}`);
         clearActiveMatch();
         render(state);
       } catch (error) {
