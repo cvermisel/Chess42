@@ -278,6 +278,7 @@
       clans: {}
     };
     let activeTab = "tournament";
+    let activeMatch = null;
     let activeMatchMode = null;
     let activeMatchId = null;
     let selectedSquare = null;
@@ -346,6 +347,7 @@
     }
     function clearActiveMatch() {
       cancelBotMove();
+      activeMatch = null;
       activeMatchMode = null;
       activeMatchId = null;
       selectedSquare = null;
@@ -385,11 +387,15 @@
     }
     function reconcileActiveMatch(state) {
       if (activeMatchId === null) return;
+      if (activeMatch && activeMatch.isLocalBot) return;
       const match = findMatch(state, activeMatchMode, activeMatchId);
       if (!match) clearActiveMatch();
-      else if (match.finished) {
-        announceResult(match);
-        clearActiveMatch();
+      else {
+        activeMatch = match;
+        if (match.finished) {
+          announceResult(match);
+          clearActiveMatch();
+        }
       }
     }
 
@@ -680,8 +686,9 @@
       $("tab-clans").setAttribute("aria-selected", String(activeTab === "clans"));
       $("board-view").hidden = activeMatchId === null;
       if (activeMatchId !== null) {
-        const match = findMatch(state, activeMatchMode, activeMatchId);
-        if (match && !match.finished) renderBoard(match, activeMatchMode);
+        const match = activeMatch && activeMatch.isLocalBot
+          ? activeMatch : findMatch(state, activeMatchMode, activeMatchId);
+        if (match && (match.isLocalBot || !match.finished)) renderBoard(match, activeMatchMode);
       }
     }
 
@@ -752,23 +759,40 @@
     }
 
     async function startBotDuel() {
-      showNotice("duels");
-      try {
-        const state = await api("duels/bot", { player_id: playerId });
-        render(state);
-        const match = state.duels.matches.find(
-          (item) => item.p1.id === playerId && item.p2.id === BOT_ID && !item.finished
-        );
-        if (match) openMatchView("duels", match.id);
-      } catch (error) {
-        showNotice("duels", error.message);
-      }
+      cancelBotMove();
+      const currentUser = latestState.duels.players.find((player) => player.id === playerId)
+        || { id: playerId, name: playerName, tornado: 0 };
+      const game = new window.Chess();
+      const localBotMatch = {
+        id: `local_bot_${Date.now()}`,
+        isLocalBot: true,
+        p1: currentUser,
+        p2: { id: BOT_ID, name: "🤖 Тестовый Братуха", tornado: 0 },
+        fen: game.fen(),
+        winner: null,
+        finished: false,
+        moves_count: 0
+      };
+      activeTab = "duels";
+      activeMatch = localBotMatch;
+      activeMatchMode = "duels";
+      activeMatchId = localBotMatch.id;
+      selectedSquare = null;
+      currentGame = game;
+      currentGameKey = `duels:${localBotMatch.id}`;
+      movePending = false;
+      botMoveFailedKey = null;
+      botRecovery = null;
+      showPageNotice("");
+      render(latestState);
+      $("board-view").scrollIntoView({ behavior: "smooth", block: "start" });
     }
 
     function openMatchView(mode, matchId) {
       activeTab = mode;
       activeMatchMode = mode;
       activeMatchId = matchId;
+      activeMatch = findMatch(latestState, mode, matchId);
       selectedSquare = null;
       currentGame = null;
       currentGameKey = null;
@@ -890,6 +914,12 @@
         ? move.color === "w" ? match.p1.id : match.p2.id : null;
       cancelBotMove();
       match.fen = nextFen;
+      if (match.isLocalBot) {
+        match.moves_count += 1;
+        if (isGameOver) finishLocalBotMatch(match, winnerId);
+        else renderBoard(match, mode);
+        return;
+      }
       movePending = true;
       renderBoard(match, mode);
       try {
@@ -925,6 +955,17 @@
         $("board-notice").textContent = error.message;
         render(latestState);
       }
+    }
+
+    function finishLocalBotMatch(match, winnerId) {
+      cancelBotMove();
+      match.finished = true;
+      match.winner = winnerId === null ? null
+        : winnerId === match.p1.id ? match.p1 : match.p2;
+      showPageNotice(
+        "🤖 Тренировочная партия окончена! (В разминке кубки Tornado не начисляются)"
+      );
+      renderBoard(match, "duels");
     }
 
     async function finishBotMatch(match, mode, botPlayerId, botColor, fen, result, detail = "") {
@@ -979,6 +1020,10 @@
     }
 
     function scheduleBotMove(match, mode, botPlayerId, botColor) {
+      if (match.isLocalBot) {
+        scheduleLocalBotMove(match, botColor);
+        return;
+      }
       if (!currentGame || movePending) return;
       const fen = currentGame.fen();
       const key = `${mode}:${match.id}:${fen}`;
@@ -1035,7 +1080,67 @@
       }, 1000);
     }
 
+    function scheduleLocalBotMove(match, botColor) {
+      if (!currentGame || movePending || match.finished) return;
+      if (currentGame.game_over()) {
+        const winnerId = currentGame.in_checkmate()
+          ? currentGame.turn() === "w" ? match.p2.id : match.p1.id : null;
+        finishLocalBotMatch(match, winnerId);
+        return;
+      }
+      const fen = currentGame.fen();
+      const key = `local:${match.id}:${fen}`;
+      if (botMoveKey === key) return;
+      cancelBotMove();
+      botMoveKey = key;
+      botMoveTimer = window.setTimeout(() => {
+        botMoveTimer = null;
+        botMoveKey = null;
+        if (
+          activeMatch !== match ||
+          !match.isLocalBot ||
+          match.finished ||
+          activeMatchId !== match.id ||
+          currentGameKey !== `duels:${match.id}` ||
+          !currentGame ||
+          currentGame.fen() !== fen ||
+          currentGame.turn() !== botColor
+        ) return;
+        try {
+          const legalMoves = currentGame.moves({ verbose: true });
+          if (!legalMoves.length) {
+            finishLocalBotMatch(match, currentGame.in_checkmate()
+              ? botColor === "w" ? match.p2.id : match.p1.id : null);
+            return;
+          }
+          const choice = legalMoves[Math.floor(Math.random() * legalMoves.length)];
+          const move = currentGame.move({
+            from: choice.from,
+            to: choice.to,
+            promotion: "q"
+          });
+          if (!move) throw new Error("Не удалось выбрать допустимый ход.");
+          match.fen = currentGame.fen();
+          match.moves_count += 1;
+          if (currentGame.game_over()) {
+            const winnerId = currentGame.in_checkmate()
+              ? move.color === "w" ? match.p1.id : match.p2.id : null;
+            finishLocalBotMatch(match, winnerId);
+          } else {
+            renderBoard(match, "duels");
+          }
+        } catch (error) {
+          match.fen = currentGame.fen();
+          finishLocalBotMatch(match, match.p1.id);
+        }
+      }, 1000);
+    }
+
     async function resign() {
+      if (activeMatch && activeMatch.isLocalBot) {
+        finishLocalBotMatch(activeMatch, activeMatch.p2.id);
+        return;
+      }
       const match = findMatch(latestState, activeMatchMode, activeMatchId);
       if (!match) return;
       const opponent = match.p1.id === playerId ? match.p2 : match.p1;
