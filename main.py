@@ -16,15 +16,18 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+import psycopg2
 
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://pre-guidance-affair-care.trycloudflare.com")
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_FILE = BASE_DIR / "data.json"
+state_logger = logging.getLogger(__name__)
 BOT_ID = 999999
 BOT_NAME = "Тестовый Братуха"
 STARTING_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
@@ -55,8 +58,8 @@ PAIR_COOLDOWN_TROPHY_NOTE = (
 )
 
 
-def save_state() -> None:
-    data = {
+def _state_payload() -> dict[str, Any]:
+    return {
         "players": {
             str(int(player_id)): player
             for player_id, player in duels["players"].items()
@@ -64,28 +67,95 @@ def save_state() -> None:
         "clans": clans,
         "payout_claimed": sorted(payout_claimed),
     }
+
+
+def _save_local_state(data: dict[str, Any]) -> None:
     temporary_path = DATA_FILE.with_suffix(".json.tmp")
     with temporary_path.open("w", encoding="utf-8") as state_file:
         json.dump(data, state_file, ensure_ascii=False, indent=2)
     os.replace(temporary_path, DATA_FILE)
 
 
-def load_state() -> None:
+def _load_local_state() -> dict[str, Any] | None:
     if not DATA_FILE.is_file():
-        return
+        return None
     with DATA_FILE.open("r", encoding="utf-8") as state_file:
-        data = json.load(state_file)
+        return json.load(state_file)
+
+
+def _postgres_url() -> str:
+    if DATABASE_URL.startswith("postgres://"):
+        return "postgresql://" + DATABASE_URL[len("postgres://"):]
+    return DATABASE_URL
+
+
+def _load_postgres_state() -> dict[str, Any] | None:
+    connection = psycopg2.connect(_postgres_url())
+    try:
+        with connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "CREATE TABLE IF NOT EXISTS app_state (id INT PRIMARY KEY, data TEXT)"
+                )
+                cursor.execute("SELECT data FROM app_state WHERE id = %s", (1,))
+                row = cursor.fetchone()
+        return json.loads(row[0]) if row is not None else None
+    finally:
+        connection.close()
+
+
+def _save_postgres_state(encoded_data: str) -> None:
+    connection = psycopg2.connect(_postgres_url())
+    try:
+        with connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "CREATE TABLE IF NOT EXISTS app_state (id INT PRIMARY KEY, data TEXT)"
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO app_state (id, data) VALUES (%s, %s)
+                    ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data
+                    """,
+                    (1, encoded_data),
+                )
+    finally:
+        connection.close()
+
+
+def save_state() -> None:
+    data = _state_payload()
+    if not DATABASE_URL:
+        _save_local_state(data)
+        return
+    try:
+        _save_postgres_state(json.dumps(data, ensure_ascii=False))
+    except Exception as error:
+        state_logger.error(
+            "PostgreSQL state save failed (%s); attempting local fallback",
+            type(error).__name__,
+        )
+        try:
+            _save_local_state(data)
+        except Exception as fallback_error:
+            state_logger.error(
+                "Local state fallback save failed (%s)",
+                type(fallback_error).__name__,
+            )
+
+
+def _restore_state(data: Any) -> None:
     if not isinstance(data, dict):
-        raise ValueError("Корневое значение data.json должно быть объектом")
+        raise ValueError("Сохранённое состояние должно быть объектом")
 
     saved_players = data.get("players", {})
     if not isinstance(saved_players, dict):
-        raise ValueError("Поле players в data.json должно быть объектом")
+        raise ValueError("Поле players в сохранённом состоянии должно быть объектом")
     players: dict[int, dict[str, Any]] = {}
     for raw_id, raw_player in saved_players.items():
         player_id = int(raw_id)
         if not isinstance(raw_player, dict):
-            raise ValueError(f"Данные игрока {player_id} в data.json должны быть объектом")
+            raise ValueError(f"Данные игрока {player_id} должны быть объектом")
         player = dict(raw_player)
         player["id"] = player_id
         player.setdefault("name", f"Игрок {player_id}")
@@ -98,11 +168,11 @@ def load_state() -> None:
 
     saved_clans = data.get("clans", {})
     if not isinstance(saved_clans, dict):
-        raise ValueError("Поле clans в data.json должно быть объектом")
+        raise ValueError("Поле clans в сохранённом состоянии должно быть объектом")
     loaded_clans = {}
     for clan_id, raw_clan in saved_clans.items():
         if not isinstance(raw_clan, dict):
-            raise ValueError(f"Данные клана {clan_id} в data.json должны быть объектом")
+            raise ValueError(f"Данные клана {clan_id} должны быть объектом")
         clan = dict(raw_clan)
         clan["id"] = str(clan_id)
         if clan.get("creator_id") is not None:
@@ -111,12 +181,48 @@ def load_state() -> None:
 
     saved_payouts = data.get("payout_claimed", [])
     if not isinstance(saved_payouts, list):
-        raise ValueError("Поле payout_claimed в data.json должно быть списком")
+        raise ValueError("Поле payout_claimed в сохранённом состоянии должно быть списком")
     duels["players"] = players
     clans.clear()
     clans.update(loaded_clans)
     payout_claimed.clear()
     payout_claimed.update(int(player_id) for player_id in saved_payouts)
+
+
+def load_state() -> None:
+    if not DATABASE_URL:
+        data = _load_local_state()
+        if data is not None:
+            _restore_state(data)
+        return
+
+    try:
+        data = _load_postgres_state()
+    except Exception as error:
+        state_logger.error(
+            "PostgreSQL state load failed (%s); attempting local fallback",
+            type(error).__name__,
+        )
+        try:
+            data = _load_local_state()
+        except Exception as fallback_error:
+            state_logger.error(
+                "Local state fallback load failed (%s)",
+                type(fallback_error).__name__,
+            )
+            return
+        if data is not None:
+            _restore_state(data)
+        return
+
+    if data is None:
+        data = _load_local_state()
+        if data is None:
+            return
+        _restore_state(data)
+        save_state()
+        return
+    _restore_state(data)
 
 
 class PlayerRequest(BaseModel):
@@ -141,7 +247,7 @@ class BotDuelRequest(BaseModel):
 
 class ClanCreateRequest(BaseModel):
     user_id: int = Field(gt=0)
-    tag: str = Field(min_length=1, max_length=5)
+    tag: str = Field(min_length=1, max_length=80)
     name: str = Field(min_length=1, max_length=80)
 
 
@@ -157,12 +263,14 @@ class MoveRequest(BaseModel):
     fen: str = Field(min_length=1, max_length=128)
     is_game_over: bool
     winner_id: int | None = None
+    is_draw: bool = False
 
 
 class WinRequest(BaseModel):
     mode: Literal["tournament", "duels"]
     match_id: int = Field(gt=0)
     player_id: int = Field(gt=0)
+    claim_afk: bool = False
 
 
 def _snapshot(player: dict[str, Any]) -> dict[str, Any]:
@@ -221,6 +329,7 @@ def _new_tournament_match(p1: dict[str, Any], p2: dict[str, Any] | None) -> dict
         "fen": STARTING_FEN,
         "winner": _snapshot(p1) if p2 is None else None,
         "moves_count": 0,
+        "last_move_at": time.time(),
         "finished": p2 is None,
     }
     tournament["next_match_id"] += 1
@@ -239,7 +348,10 @@ def _advance_tournament() -> None:
         current_round = tournament["matches"][-1]
         if any(not match["finished"] for match in current_round):
             return
-        winners = [match["winner"] for match in current_round if match["winner"] is not None]
+        winners = [
+            match["winner"] for match in current_round
+            if match["winner"] is not None and int(match["winner"].get("id", 0)) != 0
+        ]
         if len(winners) <= 1:
             tournament["champion"] = winners[0] if winners else None
             tournament["status"] = "finished"
@@ -255,6 +367,7 @@ def _new_duel_match(p1: dict[str, Any], p2: dict[str, Any]) -> dict[str, Any]:
         "fen": STARTING_FEN,
         "winner": None,
         "moves_count": 0,
+        "last_move_at": time.time(),
         "finished": False,
     }
     duels["next_match_id"] += 1
@@ -565,6 +678,11 @@ async def heartbeat(request: PlayerRequest) -> dict[str, Any]:
     if player_id == BOT_ID:
         raise HTTPException(status_code=400, detail="Этот ID зарезервирован для тренировочного бота")
     async with state_lock:
+        now = time.time()
+        duels["challenges"] = [
+            challenge for challenge in duels["challenges"]
+            if now - 120 <= float(challenge.get("created_at", 0)) <= now
+        ]
         _ensure_duel_player(player_id, name)
         state = _public_state()
         state["is_admin"] = bool(ADMIN_CHAT_ID) and str(player_id) == str(ADMIN_CHAT_ID)
@@ -574,8 +692,8 @@ async def heartbeat(request: PlayerRequest) -> dict[str, Any]:
 @app.post("/api/clans/create")
 async def create_clan(request: ClanCreateRequest) -> dict[str, Any]:
     user_id = int(request.user_id)
-    tag = request.tag.strip().upper()
-    name = request.name.strip()
+    tag = request.tag.strip().upper()[:5]
+    name = request.name.strip()[:20]
     if not tag or len(tag) > 5:
         raise HTTPException(status_code=422, detail="Тег клана должен содержать от 1 до 5 символов")
     if not name:
@@ -607,7 +725,16 @@ async def join_clan(request: ClanJoinRequest) -> dict[str, Any]:
             player = _ensure_duel_player(user_id, f"Игрок {user_id}")
         if request.clan_id is not None and request.clan_id not in clans:
             raise HTTPException(status_code=404, detail="Клан не найден")
+        previous_clan_id = player.get("clan_id")
         player["clan_id"] = request.clan_id
+        if previous_clan_id is not None and previous_clan_id != request.clan_id:
+            has_members = any(
+                int(member_id) != user_id
+                and member.get("clan_id") == previous_clan_id
+                for member_id, member in duels["players"].items()
+            )
+            if not has_members:
+                clans.pop(previous_clan_id, None)
         save_state()
         return _public_state()
 
@@ -683,6 +810,7 @@ async def create_challenge(request: ChallengeRequest) -> dict[str, Any]:
             "from_name": challenger["name"],
             "to_id": challenged["id"],
             "to_name": challenged["name"],
+            "created_at": time.time(),
         })
         duels["next_challenge_id"] += 1
         return _public_state()
@@ -772,10 +900,19 @@ async def record_move(request: MoveRequest) -> dict[str, Any]:
             not request.is_game_over or winner_id != player_id
         ):
             raise HTTPException(status_code=400, detail="Некорректный результат партии")
+        if request.is_draw and (not request.is_game_over or winner_id is not None):
+            raise HTTPException(status_code=400, detail="Некорректный результат ничьей")
+        match["last_move_at"] = time.time()
         match["fen"] = request.fen
         match["moves_count"] += 1
         if request.is_game_over:
-            _finish_match(match, winner_id, request.mode)
+            if request.is_draw:
+                match["winner"] = {"id": 0, "name": "Ничья"}
+                match["finished"] = True
+                if request.mode == "tournament":
+                    _advance_tournament()
+            else:
+                _finish_match(match, winner_id, request.mode)
         return _public_state()
 
 
@@ -793,6 +930,18 @@ async def record_win(request: WinRequest) -> dict[str, Any]:
             int(match["p1"]["id"]), int(match["p2"]["id"])
         ):
             raise HTTPException(status_code=400, detail="Игрок не участвует в этой партии")
+        if request.claim_afk:
+            if _is_practice_match(match):
+                raise HTTPException(status_code=400, detail="В тренировочной партии нельзя заявить АФК")
+            last_move_at = match.get("last_move_at")
+            if last_move_at is None or time.time() - float(last_move_at) <= 120:
+                raise HTTPException(status_code=409, detail="Соперник ещё не считается АФК")
+            fen_parts = match["fen"].split()
+            if len(fen_parts) != 6 or fen_parts[1] not in ("w", "b"):
+                raise HTTPException(status_code=409, detail="Позиция партии повреждена")
+            afk_player_id = int(match["p1"]["id"]) if fen_parts[1] == "w" else int(match["p2"]["id"])
+            if afk_player_id == player_id:
+                raise HTTPException(status_code=409, detail="Сейчас ваш ход — техническая победа недоступна")
         _finish_match(match, player_id, request.mode)
         return _public_state()
 

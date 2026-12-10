@@ -68,7 +68,13 @@
       padding: 12px; background: color-mix(in srgb, var(--text) 6%, transparent); border-radius: 12px;
     }
     .player-info { min-width: 0; }
-    .player-info strong, .player-info span { display: block; overflow-wrap: anywhere; }
+    .player-info strong, .player-info span, .player-name, .clan-membership strong,
+    .board-player strong, .entrant > span, .match-info strong, .invite-card > strong,
+    .champion strong {
+      display: block; min-width: 0; max-width: 100%; overflow: hidden;
+      text-overflow: ellipsis; white-space: nowrap;
+    }
+    .player-name { flex: 1 1 auto; }
     .player-info span, .muted, .empty { color: var(--muted); font-size: 14px; }
     .player-row button, .invite-card button, .match-card button { min-height: 40px; padding: 8px 11px; flex: 0 0 auto; }
     .invite-section { border-color: #facc15aa; background: color-mix(in srgb, #facc15 13%, var(--surface)); }
@@ -112,6 +118,15 @@
       border-radius: 13px; background: #854d0e35; font-weight: 700;
     }
     .app-notice.error { border-color: #f8717180; background: #7f1d1d40; }
+    .resume-banner {
+      position: sticky; top: 8px; z-index: 5; display: flex; align-items: center;
+      justify-content: space-between; gap: 12px; margin: 0 0 12px; padding: 14px;
+      border: 1px solid #facc15; border-radius: 14px;
+      background: linear-gradient(110deg, #facc15, #fb923c); color: #241403;
+      box-shadow: 0 8px 26px #f59e0b55;
+    }
+    .resume-banner strong { min-width: 0; font-weight: 850; }
+    .resume-banner button { flex: 0 0 auto; background: #fff; color: #241403; }
     .board-card { text-align: center; }
     .board-players { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
     .board-player { padding: 10px; border-radius: 11px; background: color-mix(in srgb, var(--text) 7%, transparent); }
@@ -146,6 +161,8 @@
       .player-row { align-items: flex-start; }
       .player-row button { max-width: 48%; white-space: normal; }
       .invite-card { align-items: flex-start; flex-direction: column; }
+      .resume-banner { align-items: stretch; flex-direction: column; }
+      .resume-banner button { width: 100%; }
     }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
   </style>
@@ -157,6 +174,10 @@
       <h1>♟ Шахматы 42</h1>
       <div class="prize" id="tornado-balance" aria-live="polite">⚡ Банки Tornado: 0 🏆</div>
     </header>
+    <div class="resume-banner" id="resume-banner" role="status" aria-live="polite" hidden>
+      <strong>⚔️ У тебя идёт незавершённая партия!</strong>
+      <button id="resume-match">Вернуться в бой</button>
+    </div>
     <div class="app-notice" id="app-notice" role="status" aria-live="polite" hidden></div>
 
     <section class="card faq-card" id="faq-card" hidden aria-labelledby="faq-title">
@@ -230,7 +251,7 @@
           <label for="clan-tag">Короткий тег (до 5 символов)</label>
           <input id="clan-tag" name="tag" maxlength="5" required placeholder="42">
           <label for="clan-name">Название клана</label>
-          <input id="clan-name" name="name" maxlength="80" required placeholder="Цыганский табор">
+          <input id="clan-name" name="name" maxlength="20" required placeholder="Цыганский табор">
           <button type="submit">🛡 Создать клан</button>
         </form>
         <p class="mode-notice" id="clan-notice" role="status"></p>
@@ -253,6 +274,7 @@
       <div class="actions">
         <button class="secondary" id="back-to-mode">⬅️ Назад</button>
         <button class="secondary" id="retry-bot" hidden>🔄 Повторить завершение партии</button>
+        <button class="secondary" id="claim-afk" hidden>⏳ Засчитать тех. победу (Соперник АФК)</button>
         <button id="resign" hidden>🏳️ Сдаться</button>
       </div>
     </section>
@@ -264,6 +286,7 @@
       try { tg.ready(); } catch (error) {}
       try { tg.expand(); } catch (error) {}
     }
+    try { window.Telegram.WebApp.enableClosingConfirmation(); } catch (error) {}
     let telegramUser = null;
     try { telegramUser = tg && tg.initDataUnsafe && tg.initDataUnsafe.user; } catch (error) {}
     const playerId = telegramUser && Number.isSafeInteger(Number(telegramUser.id))
@@ -281,6 +304,8 @@
     let activeMatch = null;
     let activeMatchMode = null;
     let activeMatchId = null;
+    let resumeMatchTarget = null;
+    const dismissedResumeMatchKeys = new Set();
     let selectedSquare = null;
     let currentGame = null;
     let currentGameKey = null;
@@ -389,7 +414,9 @@
         notify("🤖 Тренировочная партия окончена! (В разминке с ботом банки Tornado не начисляются)");
         return;
       }
-      if (!match.winner) notify("🤝 Ничья! Банки Tornado не изменились.");
+      if (!match.winner || Number(match.winner.id) === 0) {
+        notify("🤝 Ничья! Банки Tornado не изменились.");
+      }
       else if (Number(match.winner.id) === Number(playerId)) notify("🏆 Победа! +30 ⚡ банок Tornado!");
       else if (Number(match.p1.id) === Number(playerId) || Number(match.p2.id) === Number(playerId)) {
         notify("💀 Поражение! -20 ⚡ банок Tornado!");
@@ -434,8 +461,11 @@
         players.forEach((player) => {
           const row = document.createElement("li");
           row.className = "player-row";
-          row.textContent = Number(player.id) === Number(playerId)
+          const name = document.createElement("span");
+          name.className = "player-name";
+          name.textContent = Number(player.id) === Number(playerId)
             ? `${displayPlayerName(player)} — это вы` : displayPlayerName(player);
+          row.append(name);
           playerList.append(row);
         });
       }
@@ -481,6 +511,12 @@
               box.append(openMatch);
             }
           });
+          if (match.finished && match.winner && Number(match.winner.id) === 0) {
+            const result = document.createElement("div");
+            result.className = "round-title";
+            result.textContent = "🤝 Ничья";
+            box.append(result);
+          }
           section.append(box);
         });
         bracket.append(section);
@@ -665,7 +701,8 @@
         names.textContent = `${displayPlayerName(match.p1)} ⚔️ ${displayPlayerName(match.p2)}`;
         const detail = document.createElement("span");
         detail.textContent = match.finished
-          ? match.winner ? `Победитель: ${displayPlayerName(match.winner)}` : "Завершилась вничью"
+          ? match.winner && Number(match.winner.id) !== 0
+            ? `Победитель: ${displayPlayerName(match.winner)}` : "Завершилась вничью"
           : `Ходов: ${match.moves_count}`;
         info.append(names, detail);
         row.append(info);
@@ -683,6 +720,43 @@
       });
     }
 
+    function renderResumeBanner(state) {
+      const activeMatches = [];
+      (state.duels.matches || []).forEach((match) => {
+        if (!match.finished) activeMatches.push({ mode: "duels", match });
+      });
+      (state.tournament.matches || []).forEach((round) => {
+        round.matches.forEach((match) => {
+          if (!match.finished) activeMatches.push({ mode: "tournament", match });
+        });
+      });
+      const activeKeys = new Set(
+        activeMatches.map(({ mode, match }) => `${mode}:${match.id}`)
+      );
+      dismissedResumeMatchKeys.forEach((key) => {
+        if (!activeKeys.has(key)) dismissedResumeMatchKeys.delete(key);
+      });
+
+      resumeMatchTarget = null;
+      if (activeMatch || activeMatchId !== null) {
+        $("resume-banner").hidden = true;
+        return;
+      }
+      const target = activeMatches.find(({ mode, match }) =>
+        !isPracticeMatch(match) &&
+        !dismissedResumeMatchKeys.has(`${mode}:${match.id}`) &&
+        [match.p1, match.p2].some((player) =>
+          player && Number(player.id) === Number(playerId)
+        )
+      );
+      if (!target) {
+        $("resume-banner").hidden = true;
+        return;
+      }
+      resumeMatchTarget = { mode: target.mode, matchId: target.match.id };
+      $("resume-banner").hidden = false;
+    }
+
     function render(state) {
       latestState = state;
       if (typeof state.is_admin === "boolean") isAdmin = state.is_admin;
@@ -692,6 +766,7 @@
       $("tornado-balance").textContent =
         `⚡ Банки Tornado: ${currentPlayer ? Number(currentPlayer.tornado) || 0 : 0} 🏆`;
       reconcileActiveMatch(state);
+      renderResumeBanner(state);
       renderTournament(state.tournament);
       renderInvites(state.duels);
       renderOnlinePlayers(state.duels);
@@ -835,25 +910,45 @@
     }
 
     const pieceGlyphs = {
-      wk: "♔", wq: "♕", wr: "♖", wn: "♘", wb: "♗", wp: "♙",
-      bk: "♚", bq: "♛", br: "♜", bn: "♞", bb: "♝", bp: "♟"
+      "wp": "♙", "wr": "♖", "wn": "♘", "wb": "♗", "wq": "♕", "wk": "♔",
+      "bp": "♟", "br": "♜", "bn": "♞", "bb": "♝", "bq": "♛", "bk": "♚"
     };
     const pieceNames = { k: "король", q: "ферзь", r: "ладья", b: "слон", n: "конь", p: "пешка" };
 
     function renderBoard(match, mode) {
       const gameKey = `${mode}:${match.id}`;
+      let invalidServerFen = false;
       if (!currentGame || currentGameKey !== gameKey) {
-        currentGame = new window.Chess(match.fen);
+        if (match.isLocalBot) {
+          currentGame = new window.Chess(match.fen);
+        } else {
+          currentGame = new window.Chess();
+          if (typeof match.fen === "string" && currentGame.validate_fen(match.fen).valid) {
+            currentGame.load(match.fen);
+          } else {
+            invalidServerFen = true;
+          }
+        }
         currentGameKey = gameKey;
         selectedSquare = null;
       } else if (!match.isLocalBot && currentGame.fen() !== match.fen) {
-        currentGame.load(match.fen);
+        if (typeof match.fen === "string" && currentGame.validate_fen(match.fen).valid) {
+          currentGame.load(match.fen);
+        } else {
+          invalidServerFen = true;
+        }
       }
       const isPlayerOne = Number(match.p1.id) === Number(playerId);
       const isPlayerTwo = Number(match.p2.id) === Number(playerId);
       const playerColor = isPlayerOne ? "w" : isPlayerTwo ? "b" : null;
       const isActivePlayer = playerColor !== null && !match.finished;
-      const isYourTurn = isActivePlayer && currentGame.turn() === playerColor && !movePending;
+      const isYourTurn = isActivePlayer && currentGame.turn() === playerColor &&
+        !movePending && !invalidServerFen;
+      const lastMoveAt = Number(match.last_move_at);
+      const canClaimAfk = !match.isLocalBot && !isPracticeMatch(match) &&
+        isActivePlayer && !match.finished && !invalidServerFen && !movePending &&
+        currentGame.turn() !== playerColor && Number.isFinite(lastMoveAt) &&
+        Date.now() / 1000 - lastMoveAt > 120;
       const botPlayer = mode === "duels" && Number(match.p1.id) === Number(BOT_ID) ? match.p1
         : mode === "duels" && Number(match.p2.id) === Number(BOT_ID) ? match.p2 : null;
       const botColor = botPlayer === match.p1 ? "w" : "b";
@@ -869,7 +964,10 @@
       $("turn-status").classList.toggle("your-turn", isYourTurn);
       $("resign").hidden = !isActivePlayer;
       $("retry-bot").hidden = !botFailed;
-      $("board-notice").textContent = "";
+      $("claim-afk").hidden = !canClaimAfk;
+      $("board-notice").textContent = invalidServerFen
+        ? "⚠️ Получена некорректная позиция. Ходы отключены до обновления партии."
+        : "";
 
       if (selectedSquare) {
         const selectedPiece = currentGame.get(selectedSquare);
@@ -906,7 +1004,7 @@
           board.append(cell);
         });
       });
-      if (botPlayer && !match.finished && currentGame.turn() === botColor) {
+      if (!invalidServerFen && botPlayer && !match.finished && currentGame.turn() === botColor) {
         scheduleBotMove(match, mode, botPlayer.id, botColor);
       } else {
         cancelBotMove();
@@ -944,16 +1042,18 @@
       const previousFen = match.fen;
       const nextFen = currentGame.fen();
       const isGameOver = currentGame.game_over();
-      const winnerId = isGameOver && currentGame.in_checkmate()
+      const localWinnerId = isGameOver && currentGame.in_checkmate()
         ? move.color === "w" ? match.p1.id : match.p2.id : null;
       cancelBotMove();
       match.fen = nextFen;
       if (match.isLocalBot) {
         match.moves_count += 1;
-        if (isGameOver) finishLocalBotMatch(match, winnerId);
+        if (isGameOver) finishLocalBotMatch(match, localWinnerId);
         else renderBoard(match, mode);
         return;
       }
+      const isDraw = isGameOver && !currentGame.in_checkmate();
+      const winnerId = isGameOver && !isDraw ? Number(movingPlayerId) : null;
       movePending = true;
       renderBoard(match, mode);
       try {
@@ -963,7 +1063,8 @@
           player_id: movingPlayerId,
           fen: nextFen,
           is_game_over: isGameOver,
-          winner_id: winnerId
+          winner_id: winnerId,
+          is_draw: isDraw
         });
         movePending = false;
         if (isGameOver) {
@@ -1170,6 +1271,26 @@
       }, 1000);
     }
 
+    async function claimAfkWin() {
+      if (activeMatch && activeMatch.isLocalBot) return;
+      const match = findMatch(latestState, activeMatchMode, activeMatchId);
+      if (!match || match.finished || isPracticeMatch(match)) return;
+      try {
+        const state = await api("win", {
+          mode: activeMatchMode,
+          match_id: match.id,
+          player_id: Number(playerId),
+          claim_afk: true
+        });
+        const completedMatch = findMatch(state, activeMatchMode, match.id);
+        if (completedMatch) announceResult(completedMatch);
+        clearActiveMatch();
+        render(state);
+      } catch (error) {
+        $("board-notice").textContent = error.message;
+      }
+    }
+
     async function resign() {
       if (activeMatch && activeMatch.isLocalBot) {
         finishLocalBotMatch(activeMatch, activeMatch.p2.id);
@@ -1223,12 +1344,24 @@
     $("clan-form").addEventListener("submit", createClan);
     $("leave-clan").addEventListener("click", (event) => changeClan(null, event.currentTarget));
     $("bot-duel").addEventListener("click", startBotDuel);
+    $("resume-match").addEventListener("click", () => {
+      if (!resumeMatchTarget) return;
+      const { mode, matchId } = resumeMatchTarget;
+      dismissedResumeMatchKeys.delete(`${mode}:${matchId}`);
+      openMatchView(mode, matchId);
+    });
     $("back-to-mode").addEventListener("click", () => {
+      if (activeMatchId !== null && activeMatchMode && !(activeMatch && activeMatch.isLocalBot)) {
+        dismissedResumeMatchKeys.add(`${activeMatchMode}:${activeMatchId}`);
+      }
       clearActiveMatch();
       render(latestState);
     });
     $("resign").addEventListener("click", (event) =>
       withButtonsPending([event.currentTarget], resign, `resign:${activeMatchId}`)
+    );
+    $("claim-afk").addEventListener("click", (event) =>
+      withButtonsPending([event.currentTarget], claimAfkWin, `claim-afk:${activeMatchMode}:${activeMatchId}`)
     );
     $("retry-bot").addEventListener("click", retryBotFinish);
     heartbeat();
